@@ -6,6 +6,7 @@ import (
 	"log"
 
 	tccommon "github.com/tencentcloudstack/terraform-provider-tencentcloud/tencentcloud/common"
+	svctag "github.com/tencentcloudstack/terraform-provider-tencentcloud/tencentcloud/services/tag"
 	svcvpc "github.com/tencentcloudstack/terraform-provider-tencentcloud/tencentcloud/services/vpc"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
@@ -87,8 +88,62 @@ func ResourceTencentCloudVpcEndPoint() *schema.Resource {
 				Computed:    true,
 				Description: "CDC instance ID.",
 			},
+
+			"tags": {
+				Type:        schema.TypeMap,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "Tags of endpoint.",
+			},
 		},
 	}
+}
+
+type endPointTagService interface {
+	ModifyTags(ctx context.Context, resourceName string, replaceTags map[string]string, deleteKeys []string) error
+}
+
+func endPointTagsToSDK(tags map[string]string) []*vpc.Tag {
+	result := make([]*vpc.Tag, 0, len(tags))
+	for k, v := range tags {
+		key := k
+		value := v
+		result = append(result, &vpc.Tag{
+			Key:   &key,
+			Value: &value,
+		})
+	}
+	return result
+}
+
+func endPointTagSetToMap(tagSet []*vpc.Tag) map[string]string {
+	tags := make(map[string]string, len(tagSet))
+	for _, tag := range tagSet {
+		if tag == nil || tag.Key == nil {
+			continue
+		}
+		value := ""
+		if tag.Value != nil {
+			value = *tag.Value
+		}
+		tags[*tag.Key] = value
+	}
+	return tags
+}
+
+func modifyVpcEndPointTags(
+	ctx context.Context,
+	tagService endPointTagService,
+	region string,
+	endPointId string,
+	oldTags, newTags map[string]interface{},
+) error {
+	replaceTags, deleteTags := svctag.DiffTags(oldTags, newTags)
+	if len(replaceTags) == 0 && len(deleteTags) == 0 {
+		return nil
+	}
+	resourceName := fmt.Sprintf("qcs::vpc:%s:uin/:endpoint/%s", region, endPointId)
+	return tagService.ModifyTags(ctx, resourceName, replaceTags, deleteTags)
 }
 
 func resourceTencentCloudVpcEndPointCreate(d *schema.ResourceData, meta interface{}) error {
@@ -120,6 +175,10 @@ func resourceTencentCloudVpcEndPointCreate(d *schema.ResourceData, meta interfac
 
 	if v, ok := d.GetOk("end_point_vip"); ok {
 		request.EndPointVip = helper.String(v.(string))
+	}
+
+	if tags := helper.GetTags(d, "tags"); len(tags) > 0 {
+		request.Tags = endPointTagsToSDK(tags)
 	}
 
 	err := resource.Retry(tccommon.WriteRetryTimeout, func() *resource.RetryError {
@@ -235,6 +294,8 @@ func resourceTencentCloudVpcEndPointRead(d *schema.ResourceData, meta interface{
 		_ = d.Set("cdc_id", endPoint.CdcId)
 	}
 
+	_ = d.Set("tags", endPointTagSetToMap(endPoint.TagSet))
+
 	return nil
 }
 
@@ -243,6 +304,7 @@ func resourceTencentCloudVpcEndPointUpdate(d *schema.ResourceData, meta interfac
 	defer tccommon.InconsistentCheck(d, meta)()
 
 	logId := tccommon.GetLogId(tccommon.ContextNil)
+	ctx := context.WithValue(context.TODO(), tccommon.LogIdKey, logId)
 
 	request := vpc.NewModifyVpcEndPointAttributeRequest()
 
@@ -284,6 +346,15 @@ func resourceTencentCloudVpcEndPointUpdate(d *schema.ResourceData, meta interfac
 
 		if err != nil {
 			log.Printf("[CRITAL]%s create vpc endPoint failed, reason:%+v", logId, err)
+			return err
+		}
+	}
+
+	if d.HasChange("tags") {
+		oldTags, newTags := d.GetChange("tags")
+		tagService := svctag.NewTagService(meta.(tccommon.ProviderMeta).GetAPIV3Conn())
+		region := meta.(tccommon.ProviderMeta).GetAPIV3Conn().Region
+		if err := modifyVpcEndPointTags(ctx, &tagService, region, endPointId, oldTags.(map[string]interface{}), newTags.(map[string]interface{})); err != nil {
 			return err
 		}
 	}

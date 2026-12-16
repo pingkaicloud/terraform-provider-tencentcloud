@@ -9,12 +9,102 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
+	tccommon "github.com/tencentcloudstack/terraform-provider-tencentcloud/tencentcloud/common"
 	"github.com/tencentcloudstack/terraform-provider-tencentcloud/tencentcloud/connectivity"
 )
+
+const nodePoolTestClusterResponse = `{"Response":{"Clusters":[{"ClusterId":"cls-test","ClusterName":"test","ClusterType":"MANAGED_CLUSTER","ClusterStatus":"Running","ClusterOs":"test","ClusterVersion":"1.34.1","ClusterDescription":"","Property":"{}","ProjectId":0,"ClusterNodeNum":0,"ClusterNetworkSettings":{"VpcId":"vpc-test","Ipvs":false}}]}}`
+
+func nodePoolTestDetails(status string) string {
+	return fmt.Sprintf(`{"Response":{"NodePool":{"NodePoolId":"np-test","LifeState":"normal","LaunchConfigurationId":"asc-test","AutoscalingGroupId":"asg-test","AutoscalingGroupStatus":%q,"MinNodesNum":0,"MaxNodesNum":10,"DesiredNodesNum":0,"NodeCountSummary":{"AutoscalingAdded":{"Total":0},"ManuallyAdded":{"Total":0}}}}}`, status)
+}
+
+func TestNodePoolCreateReadTimeout(t *testing.T) {
+	budget := tccommon.ReadRetryTimeout + 3*time.Minute
+	for _, tt := range []struct {
+		name        string
+		timeout     time.Duration
+		createDelay time.Duration
+		wantErr     string
+	}{
+		{"ASG takes longer than an ordinary read", budget, time.Minute, ""},
+		{"create already used most of its budget", budget, 4 * time.Minute, "enabling"},
+		{"no time left for the final read", time.Minute, time.Minute, "create timeout expired"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// LifeState can be normal while the scaling group is still enabling.
+				var enabledAt time.Time
+				oldTransport := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = oldTransport })
+				http.DefaultTransport = tkeTestTransport(func(req *http.Request) (*http.Response, error) {
+					body := `{"Response":{}}`
+					switch action := req.Header.Get("X-TC-Action"); action {
+					case "CreateClusterNodePool":
+						time.Sleep(tt.createDelay)
+						enabledAt = time.Now().Add(tccommon.ReadRetryTimeout + time.Minute)
+						body = `{"Response":{"NodePoolId":"np-test"}}`
+					case "DescribeClusters":
+						body = nodePoolTestClusterResponse
+					case "DescribeClusterNodePoolDetail":
+						status := "enabling"
+						if !time.Now().Before(enabledAt) {
+							status = "enabled"
+						}
+						body = nodePoolTestDetails(status)
+					case "DescribeClusterInstances":
+						body = `{"Response":{"TotalCount":0,"InstanceSet":[]}}`
+					case "DescribeLaunchConfigurations", "DescribeAutoScalingGroups",
+						"ModifyNodePoolInstanceTypes", "ModifyLaunchConfigurationAttributes", "ModifyClusterNodePool", "ModifyAutoScalingGroup":
+					default:
+						return nil, fmt.Errorf("unexpected action %s", action)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+				})
+				meta := tkeTestMeta{client: &connectivity.TencentCloudClient{
+					Credential: common.NewCredential("test-id", "test-key"), Region: "ap-beijing", Protocol: "https", Domain: "example.invalid",
+				}}
+				r := ResourceTencentCloudKubernetesNodePool()
+				cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+					"cluster_id": "cls-test", "name": "test", "vpc_id": "vpc-test", "min_size": 0, "max_size": 10,
+					"auto_scaling_config": []interface{}{map[string]interface{}{"instance_type": "S9.LARGE8", "key_ids": []interface{}{"skey-test"}}},
+					"timeouts":            []interface{}{map[string]interface{}{"create": tt.timeout.String()}},
+				})
+				diff, err := r.Diff(t.Context(), nil, cfg, meta)
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				state, diags := r.Apply(t.Context(), nil, diff, meta)
+				if state == nil || state.ID != "cls-test#np-test" {
+					t.Fatalf("expected created pool ID, got %#v, diagnostics: %v", state, diags)
+				}
+				if tt.wantErr != "" {
+					if !diags.HasError() || !strings.Contains(fmt.Sprint(diags), tt.wantErr) || time.Since(start) != tt.timeout {
+						t.Fatalf("expected %q at %s, got %s, diagnostics: %v", tt.wantErr, tt.timeout, time.Since(start), diags)
+					}
+					return
+				}
+				if diags.HasError() || state.Attributes["enable_auto_scale"] != "true" || time.Now().Before(enabledAt) {
+					t.Fatalf("expected create to wait for the ASG to be enabled: %v", diags)
+				}
+
+				start = time.Now()
+				enabledAt = start.Add(tccommon.ReadRetryTimeout + time.Minute)
+				_, diags = r.RefreshWithoutUpgrade(t.Context(), state, meta)
+				if !diags.HasError() || !strings.Contains(fmt.Sprint(diags), "enabling") || time.Since(start) != tccommon.ReadRetryTimeout {
+					t.Fatalf("ordinary refresh took %s, diagnostics: %v", time.Since(start), diags)
+				}
+			})
+		})
+	}
+}
 
 func TestNodePoolConfigurationFailurePreservesState(t *testing.T) {
 	transientMessages := []string{
@@ -56,13 +146,13 @@ func TestNodePoolConfigurationFailurePreservesState(t *testing.T) {
 					createCalls++
 					response = `{"Response":{"NodePoolId":"np-test"}}`
 				case "DescribeClusters":
-					response = `{"Response":{"Clusters":[{"ClusterId":"cls-test","ClusterName":"test","ClusterType":"MANAGED_CLUSTER","ClusterStatus":"Running","ClusterOs":"test","ClusterVersion":"1.34.1","ClusterDescription":"","Property":"{}","ProjectId":0,"ClusterNodeNum":0,"ClusterNetworkSettings":{"VpcId":"vpc-test","Ipvs":false}}]}}`
+					response = nodePoolTestClusterResponse
 				case "DescribeClusterNodePoolDetail":
 					if len(incompleteDetails) > 0 {
 						response = incompleteDetails[0]
 						incompleteDetails = incompleteDetails[1:]
 					} else if !deleted {
-						response = `{"Response":{"NodePool":{"NodePoolId":"np-test","LifeState":"normal","LaunchConfigurationId":"asc-test","AutoscalingGroupId":"asg-test","AutoscalingGroupStatus":"enabled","MinNodesNum":0,"MaxNodesNum":10,"DesiredNodesNum":0,"NodeCountSummary":{"AutoscalingAdded":{"Total":0},"ManuallyAdded":{"Total":0}}}}}`
+						response = nodePoolTestDetails("enabled")
 					}
 				case "ModifyNodePoolInstanceTypes", "ModifyLaunchConfigurationAttributes":
 					if tt.failAction == "" {

@@ -1,0 +1,3 @@
+```release-note:bug
+resource/tencentcloud_kubernetes_node_pool: use the remaining create timeout to wait for scaling group details during the final read so slow activation does not prematurely fail node pool creation.
+```

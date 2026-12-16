@@ -39,6 +39,7 @@ The following arguments are supported:
 * `vpc_id` - (Required, String) ID of vpc instance.
 * `end_point_vip` - (Optional, String) VIP of endpoint ip.
 * `security_groups_ids` - (Optional, List: [`String`]) Ordered security groups associated with the endpoint.
+* `tags` - (Optional, Map) Tags of endpoint.
 
 ## Attributes Reference
 

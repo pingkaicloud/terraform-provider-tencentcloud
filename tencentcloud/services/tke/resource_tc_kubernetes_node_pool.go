@@ -697,6 +697,7 @@ func resourceTencentCloudKubernetesNodePoolCreate(d *schema.ResourceData, meta i
 	defer tccommon.LogElapsed("resource.tencentcloud_kubernetes_node_pool.create")()
 	defer tccommon.InconsistentCheck(d, meta)()
 
+	createDeadline := time.Now().Add(d.Timeout(schema.TimeoutCreate))
 	logId := tccommon.GetLogId(tccommon.ContextNil)
 
 	ctx := tccommon.NewResourceLifeCycleHandleFuncContext(context.Background(), logId, d, meta)
@@ -786,14 +787,14 @@ func resourceTencentCloudKubernetesNodePoolCreate(d *schema.ResourceData, meta i
 
 	d.SetId(strings.Join([]string{clusterId, nodePoolId}, tccommon.FILED_SP))
 
-	return resourceTencentCloudKubernetesNodePoolRead(d, meta)
+	return readKubernetesNodePool(d, meta, false, createDeadline)
 }
 
 func resourceTencentCloudKubernetesNodePoolRead(d *schema.ResourceData, meta interface{}) error {
-	return readKubernetesNodePool(d, meta, false)
+	return readKubernetesNodePool(d, meta, false, time.Time{})
 }
 
-func readKubernetesNodePool(d *schema.ResourceData, meta interface{}, importing bool) error {
+func readKubernetesNodePool(d *schema.ResourceData, meta interface{}, importing bool, createDeadline time.Time) error {
 	defer tccommon.LogElapsed("resource.tencentcloud_kubernetes_node_pool.read")()
 	defer tccommon.InconsistentCheck(d, meta)()
 
@@ -823,8 +824,17 @@ func readKubernetesNodePool(d *schema.ResourceData, meta interface{}, importing 
 		return nil
 	}
 
+	// A pool can be normal while its scaling group is still enabling. Failing
+	// the final read too early makes Terraform taint the newly created pool.
+	detailTimeout := tccommon.ReadRetryTimeout
+	if !createDeadline.IsZero() {
+		detailTimeout = time.Until(createDeadline)
+		if detailTimeout <= 0 {
+			return fmt.Errorf("create timeout expired before reading node pool %s details", nodePoolId)
+		}
+	}
 	var respData1 *tkev20180525.NodePool
-	reqErr1 := resource.Retry(tccommon.ReadRetryTimeout, func() *resource.RetryError {
+	reqErr1 := resource.Retry(detailTimeout, func() *resource.RetryError {
 		result, e := service.DescribeKubernetesNodePoolById1(ctx, clusterId, nodePoolId)
 		if e != nil {
 			if err := resourceTencentCloudKubernetesNodePoolReadRequestOnError1(ctx, result, e); err != nil {

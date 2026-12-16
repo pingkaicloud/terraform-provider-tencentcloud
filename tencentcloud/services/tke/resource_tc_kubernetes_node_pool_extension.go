@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
 	tchttp "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/http"
@@ -26,7 +27,7 @@ import (
 type nodePoolImportContextKey struct{}
 
 func nodePoolCustomResourceImporter(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	err := readKubernetesNodePool(d, m, true)
+	err := readKubernetesNodePool(d, m, true, time.Time{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to import resource")
 	}

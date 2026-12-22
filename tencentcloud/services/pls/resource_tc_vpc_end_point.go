@@ -99,6 +99,8 @@ func ResourceTencentCloudVpcEndPoint() *schema.Resource {
 	}
 }
 
+const vpcEndPointTagPrefix = "vpce"
+
 type endPointTagService interface {
 	ModifyTags(ctx context.Context, resourceName string, replaceTags map[string]string, deleteKeys []string) error
 }
@@ -127,7 +129,7 @@ func modifyVpcEndPointTags(
 	if len(replaceTags) == 0 && len(deleteTags) == 0 {
 		return nil
 	}
-	resourceName := fmt.Sprintf("qcs::vpc:%s:uin/:endpoint/%s", region, endPointId)
+	resourceName := fmt.Sprintf("qcs::vpc:%s:uin/:%s/%s", region, vpcEndPointTagPrefix, endPointId)
 	return tagService.ModifyTags(ctx, resourceName, replaceTags, deleteTags)
 }
 
@@ -279,18 +281,33 @@ func resourceTencentCloudVpcEndPointRead(d *schema.ResourceData, meta interface{
 		_ = d.Set("cdc_id", endPoint.CdcId)
 	}
 
-	tagService := svctag.NewTagService(meta.(tccommon.ProviderMeta).GetAPIV3Conn())
-	region := meta.(tccommon.ProviderMeta).GetAPIV3Conn().Region
-	tags, err := tagService.DescribeResourceTags(ctx, "vpc", "endpoint", region, endPointId)
+	conn := meta.(tccommon.ProviderMeta).GetAPIV3Conn()
+	tagService := svctag.NewTagService(conn)
+	tags, err := readVpcEndPointTags(endPoint.TagSet, func(prefix string) (map[string]string, error) {
+		return tagService.DescribeResourceTags(ctx, "vpc", prefix, conn.Region, endPointId)
+	})
 	if err != nil {
 		return err
 	}
-	if tags == nil {
-		tags = map[string]string{}
-	}
-	_ = d.Set("tags", tags)
+	return d.Set("tags", tags)
+}
 
-	return nil
+func readVpcEndPointTags(tagSet []*vpc.Tag, lookup func(string) (map[string]string, error)) (map[string]string, error) {
+	// An omitted TagSet needs a lookup; an explicit empty list clears stale tags.
+	if tagSet == nil {
+		tags, err := lookup(vpcEndPointTagPrefix)
+		if err != nil || tags != nil {
+			return tags, err
+		}
+	}
+	tags := make(map[string]string, len(tagSet))
+	for _, tag := range tagSet {
+		if tag == nil || tag.Key == nil || tag.Value == nil {
+			return nil, fmt.Errorf("invalid tag in DescribeVpcEndPoint response")
+		}
+		tags[*tag.Key] = *tag.Value
+	}
+	return tags, nil
 }
 
 func resourceTencentCloudVpcEndPointUpdate(d *schema.ResourceData, meta interface{}) error {

@@ -6,7 +6,43 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	vpc "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/vpc/v20170312"
 )
+
+func TestReadVpcEndPointTags(t *testing.T) {
+	unexpected := func(string) (map[string]string, error) {
+		t.Fatal("must not query Tag API when TagSet is present")
+		return nil, nil
+	}
+	k, v := "component", "ticdc"
+	tags, err := readVpcEndPointTags([]*vpc.Tag{{Key: &k, Value: &v}}, unexpected)
+	if err != nil || tags[k] != v {
+		t.Fatalf("TagSet: %v, %v", tags, err)
+	}
+	tags, err = readVpcEndPointTags([]*vpc.Tag{}, unexpected)
+	if err != nil || tags == nil || len(tags) != 0 {
+		t.Fatalf("empty TagSet: %v, %v", tags, err)
+	}
+	for _, bad := range []*vpc.Tag{nil, {Key: &k}, {Value: &v}} {
+		if _, err := readVpcEndPointTags([]*vpc.Tag{bad}, unexpected); err == nil {
+			t.Fatal("malformed tag must not clear state")
+		}
+	}
+	tags, err = readVpcEndPointTags(nil, func(prefix string) (map[string]string, error) {
+		if prefix != "vpce" {
+			t.Fatalf("unexpected prefix %q", prefix)
+		}
+		return map[string]string{k: v}, nil
+	})
+	if err != nil || tags[k] != v {
+		t.Fatalf("fallback: %v, %v", tags, err)
+	}
+	want := errors.New("lookup failed")
+	_, err = readVpcEndPointTags(nil, func(string) (map[string]string, error) { return nil, want })
+	if !errors.Is(err, want) {
+		t.Fatalf("lookup error: %v", err)
+	}
+}
 
 func TestVpcEndPointSchemaTags(t *testing.T) {
 	resource := ResourceTencentCloudVpcEndPoint()
@@ -108,7 +144,7 @@ func TestModifyVpcEndPointTags(t *testing.T) {
 			if !tt.wantCalled {
 				return
 			}
-			if fake.resourceName != "qcs::vpc:ap-guangzhou:uin/:endpoint/vpce-123" {
+			if fake.resourceName != "qcs::vpc:ap-guangzhou:uin/:vpce/vpce-123" {
 				t.Fatalf("resourceName = %q", fake.resourceName)
 			}
 			if len(fake.replaceTags) != len(tt.wantReplace) {

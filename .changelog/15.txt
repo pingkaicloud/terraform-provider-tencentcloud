@@ -1,0 +1,3 @@
+```release-note:bug
+resource/tencentcloud_vpc_end_point: fix tag updates to use the `vpce` resource prefix and read tags from the VPC endpoint TagSet before falling back to the Tag API
+```
